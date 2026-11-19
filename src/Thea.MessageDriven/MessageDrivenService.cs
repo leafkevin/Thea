@@ -231,6 +231,7 @@ class MessageDrivenService : IMessageDriven, IHostedService
                 {
                     var remaining = TimeSpan.FromSeconds(30).Subtract(DateTime.UtcNow.Subtract(this.lastInitedTime))
                         .Min(!this.rpcWaiters.IsEmpty, TimeSpan.FromSeconds(5) - DateTime.UtcNow.Subtract(this.lastClearRpcTime));
+                    if (remaining <= TimeSpan.Zero) continue;
                     await Task.Delay(remaining, this.stopTokenSource.Token);
                 }
             }
