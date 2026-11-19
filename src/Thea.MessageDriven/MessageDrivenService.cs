@@ -245,7 +245,7 @@ class MessageDrivenService : IMessageDriven, IHostedService
             {
                 var exception = ex.InnerException ?? ex;
                 this.logger.LogTagError("MessageDriven", exception, $"ExecuteAsync is failled");
-                Console.WriteLine($"MessageDriven，,ExecuteAsync is failled，{ex}");
+                Console.WriteLine($"MessageDriven，ExecuteAsync is failled，{ex}");
             }
         }
     }
