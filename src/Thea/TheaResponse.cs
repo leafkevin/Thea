@@ -43,9 +43,10 @@ public class TheaResponse
 }
 public class TheaResponse<TResult> : TheaResponse
 {
-    public new TResult Data { get => (TResult)base.Data; set => base.Data = value; }
-    public TheaResponse() : base()
+    public new TResult Data
     {
-        this.Data = (TResult)base.Data;
+        get => (TResult)base.Data;
+        set => base.Data = value;
     }
+    public TheaResponse() : base() { }
 }

@@ -241,7 +241,7 @@ class RabbitConsumer
 
                 //内部消息，交给消息总分发处处理
                 string result = null;
-                var createdAt = DateTime.UtcNow;
+                var createdAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 var headers = ea.BasicProperties.Headers;
                 if (headers != null && headers.TryGetValue("TraceId", out var objValue))
                     traceId = Encoding.UTF8.GetString((byte[])headers["TraceId"]);
@@ -300,6 +300,7 @@ class RabbitConsumer
                             if (!hasScope || hasScope && lastScopeState.IsEnabled)
                             {
                                 var resultBody = isSuccess ? "success" : "failed";
+                                var updatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                                 this.logger.LogEntity(new LogEntity
                                 {
                                     Id = logId,
@@ -311,7 +312,8 @@ class RabbitConsumer
                                     Exception = exception,
                                     Request = jsonBody,
                                     Response = result,
-                                    Elapsed = (int)DateTime.UtcNow.Subtract(createdAt).TotalMilliseconds
+                                    UpdatedAt = updatedAt,
+                                    Elapsed = (int)(updatedAt - createdAt)
                                 });
                             }
                             if (messageType == Consts.RpcMessage)
@@ -409,13 +411,13 @@ class RabbitConsumer
 
             try
             {
-                var result = Encoding.UTF8.GetString(ea.Body.Span);
+                var jsonBody = Encoding.UTF8.GetString(ea.Body.Span);
                 //Console.WriteLine($"RpcResponse, MessageId: {message.MessageId}, ReplyTo:{ea.BasicProperties.ReplyTo}, RoutingKey:{ea.RoutingKey}, DateTime: {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss}");
                 await this.parent.ProcessMessage(new Message
                 {
                     MessageId = ea.BasicProperties.MessageId,
                     Type = ea.BasicProperties.Type,
-                    Body = result
+                    Body = jsonBody
                 });
                 await this.channel.BasicAckAsync(ea.DeliveryTag, false);
             }

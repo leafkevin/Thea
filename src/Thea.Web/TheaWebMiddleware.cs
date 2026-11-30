@@ -72,6 +72,9 @@ public class TheaWebMiddleware
                 if (string.IsNullOrEmpty(logEntityInfo.Tag))
                     logEntityInfo.Tag = "Thea";
                 logEntityInfo.StatusCode = context.Response.StatusCode;
+                logEntityInfo.UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                var elapsed = logEntityInfo.UpdatedAt - logEntityInfo.CreatedAt;
+                logEntityInfo.Elapsed = (int)elapsed;
 
                 if (context.RequestAborted.IsCancellationRequested)
                 {
@@ -126,7 +129,11 @@ public class TheaWebMiddleware
     }
     private async Task<LogEntity> CreateLogEntity(string traceId, HttpContext context)
     {
-        var logEntityInfo = new LogEntity { Id = ObjectId.NewId(), TraceId = traceId };
+        var logEntityInfo = new LogEntity
+        {
+            Id = ObjectId.NewId(),
+            TraceId = traceId
+        };
         context.TraceIdentifier = traceId;
         context.Request.Headers.TryAdd("TraceId", new StringValues(traceId));
 

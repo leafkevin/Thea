@@ -61,8 +61,6 @@ class MessageDrivenService : IMessageDriven, IHostedService
     private IMessageDrivenRepository repository;
     private DateTime lastHeartbeatTime = DateTime.MinValue;
     private DateTime lastInitedTime = DateTime.MinValue;
-    private DateTime lastClearRpcTime = DateTime.MinValue;
-    private DateTime lastLoggedTime = DateTime.MinValue;
     // 0: none, 1: starting, 2: running, 3: stopping, 4: stopped
     private int appState = 0;
     private int isChangeConsumers = 0;
@@ -176,17 +174,13 @@ class MessageDrivenService : IMessageDriven, IHostedService
     }
     private async Task ExecuteAsync()
     {
+        var lastUpdateTimes = new ConcurrentDictionary<string, DateTime>();
         while (!this.stopTokenSource.IsCancellationRequested)
         {
             try
             {
-                if (DateTime.UtcNow.Subtract(this.lastInitedTime) > TimeSpan.FromSeconds(30))
-                {
-                    //有消费者，按照消费者创建的生命周期初始化，否则就按照心跳时间周期初始化
-                    await this.Initialize(false);
-                    this.lastInitedTime = DateTime.UtcNow;
-                }
-                if (!this.rpcWaiters.IsEmpty && DateTime.UtcNow.Subtract(this.lastClearRpcTime).TotalSeconds > 5)
+                await this.TimedExecute(lastUpdateTimes, "Initialize", TimeSpan.FromSeconds(30), () => this.Initialize(false));
+                await this.TimedExecute(lastUpdateTimes, !this.rpcWaiters.IsEmpty, "ClearRpcWaiters", TimeSpan.FromSeconds(5), () =>
                 {
                     var messageIds = this.rpcWaiters.Keys.ToList();
                     foreach (var messageId in messageIds)
@@ -200,40 +194,20 @@ class MessageDrivenService : IMessageDriven, IHostedService
                         //只结束超时的RPC请求，不做清理工作，清理工作在Request方法中处理
                         rpcWaiter.Waiter.TrySetException(new TimeoutException(rpcWaiter.TimeoutMessage));
                     }
-                    this.lastClearRpcTime = DateTime.UtcNow;
-                }
-                if (this.hasConsumer)
+                    return Task.CompletedTask;
+                });
+                await this.TimedExecute(lastUpdateTimes, this.hasConsumer, "WriteLogs", TimeSpan.FromSeconds(5), async () =>
                 {
                     var logs = new List<ExecLog>();
-                    while (logs.Count < 100)
-                    {
-                        if (DateTime.UtcNow.Subtract(this.lastLoggedTime) >= TimeSpan.FromSeconds(10)
-                            || DateTime.UtcNow.Subtract(this.lastInitedTime) > TimeSpan.FromSeconds(30)
-                            || !this.rpcWaiters.IsEmpty && DateTime.UtcNow.Subtract(this.lastClearRpcTime) > TimeSpan.FromSeconds(5))
-                            break;
-                        if (this.logsChannel.Reader.TryRead(out var log))
-                            logs.Add(log);
-                        else
-                        {
-                            var remaining = TimeSpan.FromSeconds(10).Subtract(DateTime.UtcNow.Subtract(this.lastLoggedTime))
-                                .Min(TimeSpan.FromSeconds(30).Subtract(DateTime.UtcNow.Subtract(this.lastInitedTime)))
-                                .Min(!this.rpcWaiters.IsEmpty, TimeSpan.FromSeconds(5) - DateTime.UtcNow.Subtract(this.lastClearRpcTime));
-                            if (remaining <= TimeSpan.Zero) break;
-                            if (!await this.ReadLog(logs, remaining))
-                                break;
-                        }
-                    }
+                    while (logs.Count < 100 && this.logsChannel.Reader.TryRead(out var log))
+                        logs.Add(log);
+
                     try { if (logs.Count > 0) await this.repository.WriteLogs(logs); }
                     catch (Exception ex) { Console.WriteLine($"MessageDriven写日志失败：{ex.Message}"); }
-                    this.lastLoggedTime = DateTime.UtcNow;
-                }
-                else
-                {
-                    var remaining = TimeSpan.FromSeconds(30).Subtract(DateTime.UtcNow.Subtract(this.lastInitedTime))
-                        .Min(!this.rpcWaiters.IsEmpty, TimeSpan.FromSeconds(5) - DateTime.UtcNow.Subtract(this.lastClearRpcTime));
-                    if (remaining <= TimeSpan.Zero) continue;
-                    await Task.Delay(remaining, this.stopTokenSource.Token);
-                }
+                });
+                var remaining = lastUpdateTimes.Values.Min(f => DateTime.UtcNow.Subtract(f));
+                if (remaining <= TimeSpan.Zero) continue;
+                await Task.Delay(remaining, this.stopTokenSource.Token);
             }
             catch (OperationCanceledException)
                 when (this.stopTokenSource.IsCancellationRequested)
@@ -248,26 +222,6 @@ class MessageDrivenService : IMessageDriven, IHostedService
                 Console.WriteLine($"MessageDriven，ExecuteAsync is failled，{ex}");
             }
         }
-    }
-    private async Task<bool> ReadLog(List<ExecLog> logs, TimeSpan timeout)
-    {
-        try
-        {
-            using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(this.stopTokenSource.Token);
-            timeoutSource.CancelAfter(timeout);
-            if (await this.logsChannel.Reader.WaitToReadAsync(timeoutSource.Token)
-                && this.logsChannel.Reader.TryRead(out var log))
-            {
-                logs.Add(log);
-                return true;
-            }
-        }
-        catch (OperationCanceledException)
-            when (!this.stopTokenSource.IsCancellationRequested)
-        {
-            // 本次日志读取超时，返回主循环刷新日志；服务停止则交给外层处理。
-        }
-        return false;
     }
     public async Task ProducerLoopAsync()
     {
@@ -800,7 +754,7 @@ class MessageDrivenService : IMessageDriven, IHostedService
                     await message.Waiter.Task;
                 }
                 //rpc结果消费者返回的消息
-                if (this.rpcWaiters.TryRemove(message.MessageId, out var rpcWaiter))
+                else if (this.rpcWaiters.TryRemove(message.MessageId, out var rpcWaiter))
                     rpcWaiter.Waiter.TrySetResult(message);
                 break;
             case Consts.ChangeConsumers:
@@ -893,6 +847,7 @@ class MessageDrivenService : IMessageDriven, IHostedService
         //心跳交换机
         await this.rabbitProducer.CreateExchange(Consts.HeartbeatExchange, Consts.TopicBindingType);
 
+        //创建队列
         string queueName = null;
         //创建工作负载队列
         foreach (var myQueue in myQueues)
@@ -979,28 +934,32 @@ class MessageDrivenService : IMessageDriven, IHostedService
         try
         {
             (var dbQueues, var dbBindings) = await this.repository.GetSettings(!isFirst);
-            //根据本地配置，更新队列状态
-            foreach (var myQueue in this.queues)
-            {
-                var dbQueue = dbQueues.Find(f => f.QueueId == myQueue.QueueId);
-                dbQueue.IsStateful = myQueue.IsStateful;
-                dbQueue.IsQuorumQueue = myQueue.IsQuorumQueue;
-                dbQueue.IsSingleActiveConsumer = myQueue.IsSingleActiveConsumer;
-
-                //确定变更类型，扩容/缩容               
-                if (dbQueue.ChangingWorkloadTotal == myQueue.WorkloadTotal)
-                    dbQueue.ChangeType = ChangeType.None;
-                else if (dbQueue.ChangingWorkloadTotal > myQueue.WorkloadTotal)
-                    dbQueue.ChangeType = ChangeType.ScalingUp;
-                else dbQueue.ChangeType = ChangeType.ScalingDown;
-            }
             var changedQueues = dbQueues;
             var changedBindings = dbBindings;
-            var removeKeys = new List<string>();
-            var confirmQueues = new List<Queue>();
 
             if (this.hasConsumer)
             {
+                var removeKeys = new List<string>();
+                //负载有变化的队列列表
+                var confirmQueues = new List<Queue>();
+
+                //根据本地配置，更新队列状态
+                foreach (var myQueue in this.queues)
+                {
+                    var dbQueue = dbQueues.Find(f => f.QueueId == myQueue.QueueId);
+                    if (dbQueue == null) continue;
+                    dbQueue.IsStateful = myQueue.IsStateful;
+                    dbQueue.IsQuorumQueue = myQueue.IsQuorumQueue;
+                    dbQueue.IsSingleActiveConsumer = myQueue.IsSingleActiveConsumer;
+
+                    //确定变更类型，扩容/缩容               
+                    if (dbQueue.ChangingWorkloadTotal == myQueue.WorkloadTotal)
+                        dbQueue.ChangeType = ChangeType.None;
+                    else if (dbQueue.ChangingWorkloadTotal > myQueue.WorkloadTotal)
+                        dbQueue.ChangeType = ChangeType.ScalingUp;
+                    else dbQueue.ChangeType = ChangeType.ScalingDown;
+                }
+
                 changedQueues = dbQueues.FindAll(f => this.localQueueIds.Contains(f.QueueId) || f.AppId != this.AppId);
                 changedBindings = dbBindings.FindAll(f => this.localExchangeIds.Contains(f.ExchangeId) || f.AppId != this.AppId);
                 var localQueues = changedQueues.FindAll(f => f.AppId == this.AppId);
@@ -1192,61 +1151,61 @@ class MessageDrivenService : IMessageDriven, IHostedService
                 }
                 if (removeKeys.Count > 0)
                     removeKeys.ForEach(f => this.consumers.TryRemove(f, out _));
-            }
 
-            removeKeys.Clear();
-            //缩容的消费者，等待关闭
-            foreach (var queueName in this.shutdownConsumers.Keys)
-            {
-                Queue myQueue = null;
-                var timedConsumers = this.shutdownConsumers[queueName];
-                if (timedConsumers.Consumers == null || timedConsumers.Consumers.Count == 0)
+
+                removeKeys.Clear();
+                //缩容的消费者，等待关闭
+                foreach (var queueName in this.shutdownConsumers.Keys)
                 {
-                    //缩容队列已经排空，上次变更路由失败，本次继续变更路由
+                    Queue myQueue = null;
+                    var timedConsumers = this.shutdownConsumers[queueName];
+                    if (timedConsumers.Consumers == null || timedConsumers.Consumers.Count == 0)
+                    {
+                        //缩容队列已经排空，上次变更路由失败，本次继续变更路由
+                        myQueue = changedQueues.Find(f => f.QueueId == timedConsumers.QueueId);
+                        if (await this.repository.ChangeRouting(myQueue))
+                            removeKeys.Add(queueName);
+                        continue;
+                    }
+                    (var isSuccess, var hasMessages) = await this.RequestApi(queueName);
+                    if (!isSuccess) hasMessages = await timedConsumers.Consumers[0].HasMessage();
+                    if (timedConsumers.HasMessages != hasMessages)
+                        timedConsumers.HasMessages = hasMessages;
+                    if (!hasMessages) timedConsumers.ConfirmTimes++;
+                    else timedConsumers.ConfirmTimes = 0;
+                    if (hasMessages || timedConsumers.ConfirmTimes < 2)
+                    {
+                        timedConsumers.UpdatedAt = DateTime.UtcNow;
+                        continue;
+                    }
+
+                    //队列排空1分钟或4个心跳后，删除消费者
+                    timeout = TimeSpan.FromMinutes(1);
+                    if (timeout < this.heartbeatCycle * 4)
+                        timeout = this.heartbeatCycle * 4;
+                    if (DateTime.UtcNow.Subtract(timedConsumers.UpdatedAt) < timeout)
+                        continue;
+
+                    foreach (var myConsumer in timedConsumers.Consumers)
+                        await myConsumer.ShutdownAsync();
+                    Console.WriteLine($"缩容队列{queueName}，所有消费者共{timedConsumers.Consumers.Count}个已关闭");
+                    timedConsumers.Consumers.Clear();
+
+                    //缩容队列已经排空，取最新的队列分片变更路由
                     myQueue = changedQueues.Find(f => f.QueueId == timedConsumers.QueueId);
                     if (await this.repository.ChangeRouting(myQueue))
                         removeKeys.Add(queueName);
-                    continue;
                 }
-                (var isSuccess, var hasMessages) = await this.RequestApi(queueName);
-                if (!isSuccess) hasMessages = await timedConsumers.Consumers[0].HasMessage();
-                if (timedConsumers.HasMessages != hasMessages)
-                    timedConsumers.HasMessages = hasMessages;
-                if (!hasMessages) timedConsumers.ConfirmTimes++;
-                else timedConsumers.ConfirmTimes = 0;
-                if (hasMessages || timedConsumers.ConfirmTimes < 2)
+                if (removeKeys.Count > 0)
+                    removeKeys.ForEach(f => this.shutdownConsumers.TryRemove(f, out _));
+
+                if (confirmQueues.Count > 0)
                 {
-                    timedConsumers.UpdatedAt = DateTime.UtcNow;
-                    continue;
+                    confirmQueues = confirmQueues.DistinctBy(f => f.QueueId).ToList();
+                    foreach (var confirmQueue in confirmQueues)
+                        await this.repository.ChangeRouting(confirmQueue);
                 }
-
-                //队列排空1分钟后，删除消费者
-                var timeout = TimeSpan.FromMinutes(1);
-                if (timeout < this.heartbeatCycle * 4)
-                    timeout = this.heartbeatCycle * 4;
-                if (DateTime.UtcNow.Subtract(timedConsumers.UpdatedAt) < timeout)
-                    continue;
-
-                foreach (var myConsumer in timedConsumers.Consumers)
-                    await myConsumer.ShutdownAsync();
-                Console.WriteLine($"缩容队列{queueName}，所有消费者共{timedConsumers.Consumers.Count}个已关闭");
-                timedConsumers.Consumers.Clear();
-
-                //缩容队列已经排空，取最新的队列分片变更路由
-                myQueue = changedQueues.Find(f => f.QueueId == timedConsumers.QueueId);
-                if (await this.repository.ChangeRouting(myQueue))
-                    removeKeys.Add(queueName);
             }
-            if (removeKeys.Count > 0)
-                removeKeys.ForEach(f => this.shutdownConsumers.TryRemove(f, out _));
-
-            if (confirmQueues.Count > 0)
-            {
-                confirmQueues = confirmQueues.DistinctBy(f => f.QueueId).ToList();
-                foreach (var confirmQueue in confirmQueues)
-                    await this.repository.ChangeRouting(confirmQueue);
-            }
-
             if (this.isProducer)
             {
                 //向发送消息循环，发送变更消息
@@ -1371,5 +1330,17 @@ class MessageDrivenService : IMessageDriven, IHostedService
             Console.WriteLine($"请求Management Api{requestUrl}失败，{ex}");
         }
         return (false, false);
+    }
+    private async Task TimedExecute(ConcurrentDictionary<string, DateTime> cronTimes, string workerName, TimeSpan interval, Func<Task> worker)
+    {
+        var lastExeuctedTime = cronTimes.GetOrAdd(workerName, f => DateTime.MinValue);
+        if (DateTime.UtcNow.Subtract(lastExeuctedTime) < interval) return;
+        await worker();
+        cronTimes.TryUpdate(workerName, DateTime.UtcNow, lastExeuctedTime);
+    }
+    private async Task TimedExecute(ConcurrentDictionary<string, DateTime> cronTimes, bool condition, string workerName, TimeSpan interval, Func<Task> worker)
+    {
+        if (!condition) return;
+        await this.TimedExecute(cronTimes, workerName, interval, worker);
     }
 }

@@ -72,14 +72,19 @@ public class RedisCache : IDistributedCache
         var database = connection.GetDatabase(this.databaseSelector(key));
         TimeSpan? expires = null;
         var jsonValue = value.ToJson();
-        if (value == null) jsonValue = string.Empty;
-        if (lifetimeMinutes > 0)
+        if (value == null)
+        {
+            jsonValue = string.Empty;
+            expires = TimeSpan.FromMinutes(1);
+        }
+        else if (lifetimeMinutes > 1)
         {
             //增加随机秒数，避免缓存雪崩
             var randomSeconds = Random.Shared.Next(-60, 60);
             expires = TimeSpan.FromMinutes(lifetimeMinutes)
                 .Add(TimeSpan.FromSeconds(randomSeconds));
         }
+        else expires = TimeSpan.FromMinutes(lifetimeMinutes);
         database.StringSet(key, jsonValue, expires);
     }
     public async Task SetAsync(string key, object value, int lifetimeMinutes = 120)
@@ -89,14 +94,19 @@ public class RedisCache : IDistributedCache
         var database = connection.GetDatabase(this.databaseSelector(key));
         TimeSpan? expires = null;
         var jsonValue = value.ToJson();
-        if (value == null) jsonValue = string.Empty;
-        if (lifetimeMinutes > 0)
+        if (value == null)
+        {
+            jsonValue = string.Empty;
+            expires = TimeSpan.FromMinutes(1);
+        }
+        else if (lifetimeMinutes > 1)
         {
             //增加随机秒数，避免缓存雪崩
             var randomSeconds = Random.Shared.Next(-60, 60);
             expires = TimeSpan.FromMinutes(lifetimeMinutes)
                 .Add(TimeSpan.FromSeconds(randomSeconds));
         }
+        else expires = TimeSpan.FromMinutes(lifetimeMinutes);
         await database.StringSetAsync(key, jsonValue, expires);
     }
     public bool TryGet<T>(string key, out T result)

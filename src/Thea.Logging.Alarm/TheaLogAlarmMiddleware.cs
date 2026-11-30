@@ -1,4 +1,5 @@
 ﻿using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System;
 using System.Collections.Generic;
@@ -14,8 +15,10 @@ public class TheaLogAlarmMiddleware
     private readonly LoggerHandlerDelegate next;
     private readonly int alarmLevel = (int)LogLevel.Warning;
     private readonly List<string> ignoreKeywords;
+    private readonly bool isDevelopment;
 
-    public TheaLogAlarmMiddleware(LoggerHandlerDelegate next, IAlarmService alarmService, IConfiguration configuration, ILogger<TheaLogAlarmMiddleware> logger)
+    public TheaLogAlarmMiddleware(LoggerHandlerDelegate next, IAlarmService alarmService,
+        IConfiguration configuration, IHostEnvironment hostEnvironment, ILogger<TheaLogAlarmMiddleware> logger)
     {
         this.next = next;
         this.alarmService = alarmService;
@@ -28,6 +31,7 @@ public class TheaLogAlarmMiddleware
             else logger.LogWarning($"The LogLevel value '{logLevel}' is invalid, the default value is 'Warning'.");
         }
         this.ignoreKeywords = configuration.GetSection("Alarm:IngoreKeywords").Get<List<string>>();
+        this.isDevelopment = hostEnvironment.IsDevelopment();
     }
     public async Task Invoke(LogEntity logEntityInfo)
     {
@@ -47,7 +51,11 @@ public class TheaLogAlarmMiddleware
                 // 过滤掉一些不需要告警的关键词，比如特定的错误码等，减少不必要的告警
                 if (this.ignoreKeywords != null)
                 {
-                    var response = logEntityInfo.Response.JsonTo<TheaResponse>();
+                    if (!logEntityInfo.Response.TryJsonTo<TheaResponse>(out var response))
+                    {
+                        await this.next(logEntityInfo);
+                        return;
+                    }
                     var myKeyword = response?.Code.ToString();
                     if (!string.IsNullOrEmpty(myKeyword) && this.ignoreKeywords.Contains(myKeyword))
                     {
@@ -55,13 +63,14 @@ public class TheaLogAlarmMiddleware
                         return;
                     }
                 }
+                if (this.isDevelopment) Console.WriteLine(logEntityInfo.ToJson());
             }
             if (logEntityInfo.LogLevel > (int)LogLevel.Warning)
             {
                 title = "异常告警";
                 level = 1;
             }
-            var logTime = DateTimeOffset.FromUnixTimeMilliseconds(logEntityInfo.LogTime);
+            var logTime = DateTimeOffset.FromUnixTimeMilliseconds(logEntityInfo.CreatedAt);
             var environment = logEntityInfo.Environment;
             var content = new List<KeyValuePair<string, string>>()
             {

@@ -29,7 +29,8 @@ public class LogEntity
 
     [JsonIgnore]
     public object Exception { get; set; }
-    public long LogTime { get; set; } = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    public long CreatedAt { get; set; } = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    public long UpdatedAt { get; set; }
     public int? Elapsed { get; set; }
     /// <summary>
     /// 为false时，可抛弃日志记录

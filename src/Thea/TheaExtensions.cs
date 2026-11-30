@@ -16,8 +16,41 @@ public static class TheaExtensions
         if (obj is JsonElement element)
             return TheaJsonSerializer.Deserialize<T>(element.GetRawText());
         if (obj is string json)
+        {
+            if (string.IsNullOrEmpty(json))
+                return default;
             return TheaJsonSerializer.Deserialize<T>(json);
+        }
         return obj.ConvertTo<T>();
+    }
+    public static bool TryJsonTo<T>(this object obj, out T result)
+    {
+        if (obj == null)
+        {
+            result = default;
+            return false;
+        }
+        try
+        {
+            if (obj is JsonElement element)
+                result = TheaJsonSerializer.Deserialize<T>(element.GetRawText());
+            else if (obj is string json)
+            {
+                if (string.IsNullOrEmpty(json))
+                {
+                    result = default;
+                    return false;
+                }
+                result = TheaJsonSerializer.Deserialize<T>(json);
+            }
+            else result = obj.ConvertTo<T>();
+            return true;
+        }
+        catch
+        {
+            result = default;
+            return false;
+        }
     }
     public static T ConvertTo<T>(this object obj)
     {

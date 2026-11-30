@@ -191,4 +191,5 @@ public class TelegramChannel
     public string ChannelId { get; set; }
     public long ChatId { get; set; }
     public string Token { get; set; }
+    public List<string> UpgradingIds { get; set; }
 }

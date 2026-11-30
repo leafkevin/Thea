@@ -85,9 +85,9 @@ public class WechatAlarmService : IAlarmService
         }, options: TheaJsonSerializer.SerializerOptions);
         var respMessage = await this.httpClient.PostAsync(pushUrl, jsonContent);
         respMessage.EnsureSuccessStatusCode();
-    }
-    class HttpPusherChannel
-    {
-        public string PushUrl { get; set; }
-    }
+    } 
+}
+class HttpPusherChannel
+{
+    public string PushUrl { get; set; }
 }
