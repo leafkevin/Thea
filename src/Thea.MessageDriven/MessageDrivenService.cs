@@ -60,7 +60,6 @@ class MessageDrivenService : IMessageDriven, IHostedService
     private readonly ILogger<MessageDrivenService> logger;
     private IMessageDrivenRepository repository;
     private DateTime lastHeartbeatTime = DateTime.MinValue;
-    private DateTime lastInitedTime = DateTime.MinValue;
     // 0: none, 1: starting, 2: running, 3: stopping, 4: stopped
     private int appState = 0;
     private int isChangeConsumers = 0;
@@ -325,13 +324,9 @@ class MessageDrivenService : IMessageDriven, IHostedService
                 }
                 while (this.failedMessages.TryPeek(out var failedMessage))
                 {
-                    if (this.messageChannel.Writer.TryWrite(failedMessage))
-                    {
-                        this.failedMessages.TryDequeue(out _);
-                        continue;
-                    }
-                    //阻塞了就切换到发送消息
-                    break;
+                    if (!this.messageChannel.Writer.TryWrite(failedMessage))
+                        break;
+                    this.failedMessages.TryDequeue(out _);
                 }
             }
             catch (Exception ex)
@@ -356,7 +351,6 @@ class MessageDrivenService : IMessageDriven, IHostedService
                 this.heartbeats[this.ServiceId] = DateTime.UtcNow;
             }
             await this.Initialize(true);
-            this.lastInitedTime = DateTime.UtcNow;
             if (this.isProducer) this.producerTask = this.ProducerLoopAsync();
             this.mainTask = this.ExecuteAsync();
 
@@ -1336,7 +1330,7 @@ class MessageDrivenService : IMessageDriven, IHostedService
         var lastExeuctedTime = cronTimes.GetOrAdd(workerName, f => DateTime.MinValue);
         if (DateTime.UtcNow.Subtract(lastExeuctedTime) < interval) return;
         await worker();
-        cronTimes.TryUpdate(workerName, DateTime.UtcNow, lastExeuctedTime);
+        cronTimes[workerName] = DateTime.UtcNow;
     }
     private async Task TimedExecute(ConcurrentDictionary<string, DateTime> cronTimes, bool condition, string workerName, TimeSpan interval, Func<Task> worker)
     {
