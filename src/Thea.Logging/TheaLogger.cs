@@ -65,10 +65,12 @@ public class TheaLogger : ILogger
         logEntityInfo.Environment = this.environment;
         if (hasScope) logEntityInfo.LoadFrom(lastLogEntityInfo);
         //有手动传进来的耗时，不再计算
+
         if (!logEntityInfo.Elapsed.HasValue)
         {
             var nowTimestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            logEntityInfo.Elapsed = (int)(nowTimestamp - logEntityInfo.LogTime);
+            logEntityInfo.UpdatedAt = nowTimestamp;
+            logEntityInfo.Elapsed = (int)(nowTimestamp - logEntityInfo.CreatedAt);
         }
         this.processor.TryWrite(logEntityInfo);
     }

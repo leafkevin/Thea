@@ -52,8 +52,8 @@ public class DefaultRepository : IMessageDrivenRepository
                 .OnDuplicateKeyUpdate()
                 .Set(f => new
                 {
-                    AppId = f.Values(f.AppId),
-                    IsStateful = f.Values(f.IsStateful)
+                    AppId = Sql.Values(f.AppId),
+                    IsStateful = Sql.Values(f.IsStateful)
                 })
                 .ExecuteAsync();
         }
@@ -64,9 +64,9 @@ public class DefaultRepository : IMessageDrivenRepository
                 .OnDuplicateKeyUpdate()
                 .Set(f => new
                 {
-                    BindType = f.Values(f.BindType),
-                    BindingKey = f.Values(f.BindingKey),
-                    IsDelay = f.Values(f.IsDelay)
+                    BindType = Sql.Values(f.BindType),
+                    BindingKey = Sql.Values(f.BindingKey),
+                    IsDelay = Sql.Values(f.IsDelay)
                 })
                 .ExecuteAsync();
         }

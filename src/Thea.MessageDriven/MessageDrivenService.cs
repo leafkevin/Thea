@@ -63,6 +63,7 @@ class MessageDrivenService : IMessageDriven, IHostedService
     // 0: none, 1: starting, 2: running, 3: stopping, 4: stopped
     private int appState = 0;
     private int isChangeConsumers = 0;
+    private int routingsHashCode = 0;
 
     internal readonly TimeSpan heartbeatCycle;
     internal RabbitProducer rabbitProducer;
@@ -232,7 +233,7 @@ class MessageDrivenService : IMessageDriven, IHostedService
                 WorkloadTotal = queue.IsStateful ? Math.Min(queue.WorkloadTotal, queue.ChangingWorkloadTotal) : 0
             })
             .DistinctBy(f => f.ExchangeId).ToDictionary(f => f.ExchangeId, f => f);
-        while (await this.messageChannel.Reader.WaitToReadAsync())
+        while (!this.failedMessages.IsEmpty || (await this.messageChannel.Reader.WaitToReadAsync()))
         {
             try
             {
@@ -1211,12 +1212,25 @@ class MessageDrivenService : IMessageDriven, IHostedService
                         WorkloadTotal = queue.IsStateful ? Math.Min(queue.WorkloadTotal, queue.ChangingWorkloadTotal) : 0
                     })
                     .DistinctBy(f => f.ExchangeId).ToDictionary(f => f.ExchangeId, f => f);
-                await this.messageChannel.Writer.WriteAsync(new Message
+                var hashCode = new HashCode();
+                foreach (var routing in routings.Values)
                 {
-                    MessageId = ObjectId.NewId(),
-                    Type = Consts.ChangeConsumers,
-                    Body = routings
-                });
+                    hashCode.Add(routing.ExchangeId);
+                    hashCode.Add(routing.IsStateful);
+                    hashCode.Add(routing.WorkloadTotal);
+                }
+                var myHashCode = hashCode.ToHashCode();
+                if (myHashCode != this.routingsHashCode)
+                {
+                    await this.messageChannel.Writer.WriteAsync(new Message
+                    {
+                        MessageId = ObjectId.NewId(),
+                        Type = Consts.ChangeConsumers,
+                        Body = routings
+                    });
+                    this.routingsHashCode = myHashCode;
+                    Console.WriteLine($"{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss}, 变更路由，当前路由信息：{routings.Values.ToJson()}");
+                }
             }
 
             this.queues = changedQueues;

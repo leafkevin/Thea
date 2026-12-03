@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Text.Json.Serialization;
 using System.Threading.Tasks;
 
 namespace Thea.Alarm;
@@ -17,7 +18,9 @@ public class AlarmRequest
     public int SenceKey { get; set; }
     public string Title { get; set; }
     public List<KeyValuePair<string, string>> Content { get; set; }
+    [JsonIgnore]
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    [JsonIgnore]
     public int FiredTimes { get; set; }
 }
 public interface IAlarmImageConverter
