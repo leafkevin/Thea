@@ -253,7 +253,11 @@ class MessageDrivenService : IMessageDriven, IHostedService
                                     DeliveryMode = DeliveryModes.Persistent,
                                     AppId = this.AppId,
                                     MessageId = message.MessageId,
-                                    Headers = new Dictionary<string, object> { { "TraceId", message.TraceId } }
+                                    Headers = new Dictionary<string, object>
+                                    {
+                                        { "TraceId", message.TraceId },
+                                        { "RoutingKey", message.RoutingKey }
+                                    }
                                 };
                                 if (message.ScheduleTimeUtc.HasValue)
                                 {
@@ -574,40 +578,37 @@ class MessageDrivenService : IMessageDriven, IHostedService
             Consumers = new()
         });
     }
-    public void UseStatefulConsumer(string exchange, string queue, MethodInfo methodInfo, bool isSingleActiveConsumer = true, bool isQuorumQueue = true)
+    public void UseStatefulQueue(string queue, bool isMailbox = false, bool isSingleActiveConsumer = true, bool isQuorumQueue = true)
+    {
+        this.hasConsumer = true;
+        if (this.queues.Exists(f => f.QueueId == queue))
+            throw new Exception($"队列{queue}已注册");
+        if (isMailbox && !isSingleActiveConsumer)
+            throw new NotSupportedException("Mailbox模式必须与单一激活消费者配合使用");
+
+        this.queues.Add(new Queue
+        {
+            QueueId = queue,
+            AppId = this.AppId,
+            IsQuorumQueue = isQuorumQueue,
+            IsStateful = true,
+            IsSingleActiveConsumer = isSingleActiveConsumer,
+            IsMailbox = isMailbox,
+            PrefetchCount = 250,
+            WorkloadTotal = 2,
+            ChangingWorkloadTotal = 2,
+            IsLogEnabled = false
+        });
+    }
+    public void UseStatefulConsumer(string exchange, string queue, MethodInfo methodInfo)
     {
         if (methodInfo == null)
             throw new ArgumentNullException(nameof(methodInfo));
-
-        this.hasConsumer = true;
+        if (!this.queues.Exists(f => f.QueueId == queue))
+            throw new Exception("请先使用UseStatefulQueue方法注册有状态队列，再调用此方法");
         if (!this.consumerHandlers.TryGetValue(queue, out var exchangeHandlers))
             this.consumerHandlers.TryAdd(queue, exchangeHandlers = new());
         exchangeHandlers.TryAdd(exchange, methodInfo);
-        var myQueue = this.queues.Find(f => f.QueueId == queue);
-        if (myQueue == null)
-        {
-            this.queues.Add(new Queue
-            {
-                QueueId = queue,
-                AppId = this.AppId,
-                IsQuorumQueue = isQuorumQueue,
-                IsStateful = true,
-                IsSingleActiveConsumer = isSingleActiveConsumer,
-                PrefetchCount = 250,
-                WorkloadTotal = 2,
-                ChangingWorkloadTotal = 2,
-                IsLogEnabled = false
-            });
-        }
-        else
-        {
-            //队列绑定了exchange交换机的有状态队列，同时又作为其他交换机的无状态队列订阅，以有状态队列配置为主
-            myQueue.IsQuorumQueue = isQuorumQueue;
-            myQueue.IsSingleActiveConsumer = isSingleActiveConsumer;
-            myQueue.PrefetchCount = 250;
-            myQueue.WorkloadTotal = 2;
-            myQueue.ChangingWorkloadTotal = 2;
-        }
         if (!this.bindings.Exists(f => f.ExchangeId == exchange && f.QueueId == queue))
         {
             this.bindings.Add(new Binding
@@ -702,6 +703,8 @@ class MessageDrivenService : IMessageDriven, IHostedService
     }
     public async Task Change(string queueId, int workloadTotal, int? prefetchCount = null, bool? isLogEnabled = null)
     {
+        if (prefetchCount.HasValue && (prefetchCount.Value < 1 || prefetchCount.Value > ushort.MaxValue))
+            throw new ArgumentOutOfRangeException(nameof(prefetchCount), "PrefetchCount 必须在 1 到 65535 之间。");
         this.EnsureAvailable();
         if (workloadTotal <= 0) throw new Exception("workloadTotal必须大于0");
 
@@ -811,9 +814,11 @@ class MessageDrivenService : IMessageDriven, IHostedService
         foreach (var myQueue in this.queues)
         {
             var dbQueue = dbQueues.Find(f => f.QueueId == myQueue.QueueId);
+            if (dbQueue == null) continue;
             dbQueue.IsStateful = myQueue.IsStateful;
             dbQueue.IsQuorumQueue = myQueue.IsQuorumQueue;
             dbQueue.IsSingleActiveConsumer = myQueue.IsSingleActiveConsumer;
+            dbQueue.IsMailbox = myQueue.IsMailbox;
             //以数据库配置为主
             dbQueue.ChangeType = ChangeType.None;
         }
@@ -946,6 +951,7 @@ class MessageDrivenService : IMessageDriven, IHostedService
                     dbQueue.IsStateful = myQueue.IsStateful;
                     dbQueue.IsQuorumQueue = myQueue.IsQuorumQueue;
                     dbQueue.IsSingleActiveConsumer = myQueue.IsSingleActiveConsumer;
+                    dbQueue.IsMailbox = myQueue.IsMailbox;
 
                     //确定变更类型，扩容/缩容               
                     if (dbQueue.ChangingWorkloadTotal == myQueue.WorkloadTotal)

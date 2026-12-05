@@ -74,6 +74,10 @@ public class Queue
 
 
     /// <summary>
+    /// 是否启用Mailbox模式
+    /// </summary>
+    public bool IsMailbox { get; set; }
+    /// <summary>
     /// 是否仲裁队列
     /// </summary>
     public bool IsQuorumQueue { get; set; }

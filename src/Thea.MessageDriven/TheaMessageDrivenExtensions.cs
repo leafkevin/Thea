@@ -25,15 +25,10 @@ public static class TheaMessageDrivenExtensions
         service.Start();
         return app;
     }
-    public static MessageDrivenBuilder UseStatefulConsumer<TConsumer>(this MessageDrivenBuilder buidler, string exchange, string queue, Expression<Func<TConsumer, Delegate>> consumerHandlerSelector, bool isSingleActiveConsumer = true, bool isQuorumQueue = true)
+    public static MessageDrivenBuilder UseStatefulConsumer<TConsumer>(this MessageDrivenBuilder buidler, string exchange, string queue, Expression<Func<TConsumer, Delegate>> consumerHandlerSelector)
     {
         var consumerHandler = VisitExpr(consumerHandlerSelector.Body);
-        buidler.UseStatefulConsumer<TConsumer>(exchange, queue, consumerHandler, isSingleActiveConsumer, isQuorumQueue);
-        return buidler;
-    }
-    public static MessageDrivenBuilder UseTransferConsumer(this MessageDrivenBuilder buidler, int workloadTotal = 1, bool isSingleActiveConsumer = true, bool isQuorumQueue = true)
-    {
-        buidler.UseTransferConsumer(workloadTotal, isSingleActiveConsumer, isQuorumQueue);
+        buidler.UseStatefulConsumer<TConsumer>(exchange, queue, consumerHandler);
         return buidler;
     }
     public static MessageDrivenBuilder UseSubscriber<TConsumer>(this MessageDrivenBuilder buidler, string queue, Expression<Func<TConsumer, Delegate>> consumerHandlerSelector, bool isQuorumQueue = true)

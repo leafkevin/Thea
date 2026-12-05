@@ -18,7 +18,13 @@ namespace Thea.MessageDriven;
 
 class RabbitConsumer
 {
+    // 每个物理队列消费者独占一个 Mailbox，容量不与其他队列或分片共享。
+    private Mailbox mailbox;
+    private readonly SemaphoreSlim acknowledgementLocker = new(1, 1);
+    // 完整启停流程互斥，可以跨 await 持有。
     private readonly SemaphoreSlim lifecycleLocker = new(1, 1);
+    // 接纳状态、工作项计数和排空通知的短临界区，不能跨 await 持有。
+    private readonly object stateSyncRoot = new();
     private int workers = 0;
     private readonly MessageDrivenService parent;
     private readonly ILogger<RabbitConsumer> logger;
@@ -37,6 +43,7 @@ class RabbitConsumer
     public volatile bool IsLogEnabled;
 
     private QueueType queueType => this.dispatchInfo.QueueType;
+    private bool isMailbox => this.dispatchInfo.Queue.IsMailbox;
     public string QueueId => this.dispatchInfo.Queue.QueueId;
     public int QueueIndex => this.dispatchInfo.QueueIndex;
     public string QueueName => this.dispatchInfo.QueueName;
@@ -70,7 +77,8 @@ class RabbitConsumer
         {
             UserName = user,
             Password = password,
-            AutomaticRecoveryEnabled = true,
+            // Mailbox 模式由框架在旧任务排空后重建连接，避免自动恢复叠加旧投递。
+            AutomaticRecoveryEnabled = !this.isMailbox,
             ConsumerDispatchConcurrency = 1,
             RequestedHeartbeat = TimeSpan.FromSeconds(10),
             NetworkRecoveryInterval = TimeSpan.FromSeconds(5),
@@ -86,20 +94,37 @@ class RabbitConsumer
     public async Task StartAsync()
     {
         await this.lifecycleLocker.WaitAsync();
-        var originalState = Interlocked.CompareExchange(ref this.state, 1, 0);
-        if (originalState != 0) return;
-        this.lifecycleLocker.Release();
+        try { await this.StartCoreAsync(); }
+        finally { this.lifecycleLocker.Release(); }
+    }
+    private async Task StartCoreAsync()
+    {
         try
         {
-            var workerCount = Volatile.Read(ref this.workers);
-            if (Volatile.Read(ref this.workers) != 0)
-                throw new InvalidOperationException($"消费者启动失败，仍有{workerCount}个Worker未结束，ConsumerId: {this.ConsumerId}, QueueName: {this.QueueName}");
-
-            Interlocked.Exchange(ref this.workers, 0);
-            this.workersWaiter = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (this.stateSyncRoot)
+            {
+                if (this.state != 0) return;
+                if (this.workers != 0)
+                    throw new InvalidOperationException($"消费者启动失败，仍有{this.workers}个Worker未结束，ConsumerId: {this.ConsumerId}, QueueName: {this.QueueName}");
+                // 状态发布与排空通知初始化不可被消息接纳或旧工作项退出打断。
+                this.workersWaiter = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                Volatile.Write(ref this.state, 1);
+            }
+            // 使用同一启动快照设置本地容量和 Broker QoS，避免配置更新造成两者不一致。
+            var prefetchCount = this.PrefetchCount;
+            if (prefetchCount is < 1 or > ushort.MaxValue)
+                throw new ArgumentOutOfRangeException(nameof(this.PrefetchCount), "PrefetchCount 必须在 1 到 65535 之间。");
+            if (this.mailbox != null) await this.mailbox.DisposeAsync();
+            if (this.isMailbox)
+            {
+                if (!this.dispatchInfo.Queue.IsSingleActiveConsumer)
+                    throw new InvalidOperationException("Mailbox 要求单活消费者。");
+                this.mailbox = new Mailbox(prefetchCount,
+                    ex => this.logger.LogTagError("RabbitConsumer", ex, $"Mailbox 工作项异常：{this.QueueName}"));
+            }
             this.connection = await this.factory.CreateConnectionAsync(this.parent.tcpEndPoints, this.ConsumerId);
             this.channel = await this.connection.CreateChannelAsync();
-            await this.channel.BasicQosAsync(0, (ushort)this.PrefetchCount, false);
+            await this.channel.BasicQosAsync(0, (ushort)prefetchCount, false);
             switch (this.queueType)
             {
                 case QueueType.Heartbeat:
@@ -118,7 +143,7 @@ class RabbitConsumer
         }
         catch (Exception ex)
         {
-            Interlocked.Exchange(ref this.state, originalState);
+            lock (this.stateSyncRoot) Volatile.Write(ref this.state, 0);
             await this.DisposeAsync();
             this.logger.LogTagError("RabbitConsumer", ex, $"启动消费者失败，QueueName: {this.QueueName}, ConsumerId: {this.ConsumerId}, Workers: {Volatile.Read(ref this.workers)}");
             Console.WriteLine($"启动消费者失败，QueueName: {this.QueueName}, ConsumerId: {this.ConsumerId}, Workers: {Volatile.Read(ref this.workers)}");
@@ -126,24 +151,31 @@ class RabbitConsumer
     }
     public async Task ShutdownAsync()
     {
-        Task workersTask = null;
         await this.lifecycleLocker.WaitAsync();
-        try
+        try { await this.ShutdownCoreAsync(); }
+        finally { this.lifecycleLocker.Release(); }
+    }
+    private async Task ShutdownCoreAsync()
+    {
+        Task workersTask = null;
+        lock (this.stateSyncRoot)
         {
-            if (Interlocked.CompareExchange(ref this.state, 2, 1) != 1) return;
-            workersTask = Volatile.Read(ref this.workers) > 0
+            if (this.state != 1) return;
+            Volatile.Write(ref this.state, 2);
+            workersTask = this.workers > 0
                 ? this.workersWaiter.Task : Task.CompletedTask;
         }
-        finally { this.lifecycleLocker.Release(); }
         try
         {
-            using var timeoutSource = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            using var timeoutSource = new CancellationTokenSource(TimeSpan.FromSeconds(120));
             //先停止投递
             if (this.channel?.IsOpen == true && !string.IsNullOrEmpty(this.consumerTag))
                 await this.channel.BasicCancelAsync(this.consumerTag, cancellationToken: timeoutSource.Token);
 
-            //等待正在处理的回调完成
+            // 等待所有已接纳投递完成业务、回包和确认，而非仅等待接收回调返回。
             await workersTask.WaitAsync(timeoutSource.Token);
+            if (this.isMailbox)
+                await this.mailbox.DisposeAsync().AsTask().WaitAsync(timeoutSource.Token);
         }
         catch (Exception ex)
         {
@@ -154,7 +186,8 @@ class RabbitConsumer
         {
             //释放资源
             await this.DisposeAsync();
-            Interlocked.Exchange(ref this.state, 0);
+            lock (this.stateSyncRoot)
+                Interlocked.Exchange(ref this.state, 0);
         }
     }
     public async Task<bool> HasMessage()
@@ -206,17 +239,36 @@ class RabbitConsumer
         this.consumer = null;
         this.consumerTag = null;
     }
-    private async Task SafeNack(IChannel rabbitChannel, ulong deliveryTag)
+    private async Task SafeNack(IChannel rabbitChannel, ulong deliveryTag, bool requeue = true)
     {
+        await this.acknowledgementLocker.WaitAsync();
         try
         {
             if (rabbitChannel?.IsOpen ?? false)
-                await rabbitChannel.BasicNackAsync(deliveryTag, false, true);
+                await rabbitChannel.BasicNackAsync(deliveryTag, false, requeue);
         }
         catch (Exception ex)
         {
             this.logger.LogTagError("RabbitConsumer", ex, $"SafeNack，拒绝消息失败, ConsumerId: {this.ConsumerId}, QueueName: {this.QueueName}, DeliveryTag: {deliveryTag}");
         }
+        finally { this.acknowledgementLocker.Release(); }
+    }
+    private async Task AckAsync(IChannel rabbitChannel, ulong deliveryTag)
+    {
+        await this.acknowledgementLocker.WaitAsync();
+        try { await rabbitChannel.BasicAckAsync(deliveryTag, false); }
+        finally { this.acknowledgementLocker.Release(); }
+    }
+    private static string ReadHeader(IDictionary<string, object> headers, string name)
+    {
+        if (headers == null || !headers.TryGetValue(name, out var value) || value == null) return null;
+        return value switch
+        {
+            byte[] bytes => Encoding.UTF8.GetString(bytes),
+            ReadOnlyMemory<byte> bytes => Encoding.UTF8.GetString(bytes.Span),
+            string text => text,
+            _ => throw new FormatException($"消息头{name}必须是字符串。")
+        };
     }
     private async Task BindUserMessageHandler()
     {
@@ -224,33 +276,71 @@ class RabbitConsumer
         //用户消息队列
         this.consumer.ReceivedAsync += async (model, ea) =>
         {
+            var rabbitChannel = this.channel;
+            var deliveryTag = ea.DeliveryTag;
             if (!await this.TryEnterAsync())
+            {
+                await this.SafeNack(rabbitChannel, deliveryTag);
                 return;
-
+            }
             IDisposable scopeObj = null;
             string traceId = null;
+            string routingKey = null;
             string jsonBody = null;
             var messageId = ea.BasicProperties.MessageId;
             var messageType = ea.BasicProperties.Type;
+            var headers = ea.BasicProperties.Headers;
+            var exchange = ea.Exchange;
+            var replyTo = ea.BasicProperties.ReplyTo;
             try
             {
-                var iLoop = 0;
-                Exception exception = null;
-                bool isSuccess = true;
+                traceId = ReadHeader(headers, "TraceId");
+                routingKey = ReadHeader(headers, "RoutingKey");
+                if (this.isMailbox && string.IsNullOrEmpty(routingKey))
+                    throw new FormatException("Mailbox 消息必须包含原始 RoutingKey 消息头。");
+                // 回调返回前复制正文，后台任务不再引用 ea 的内存和属性。
                 jsonBody = Encoding.UTF8.GetString(ea.Body.Span);
-
-                //内部消息，交给消息总分发处处理
-                string result = null;
-                var createdAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                var headers = ea.BasicProperties.Headers;
-                if (headers != null && headers.TryGetValue("TraceId", out var objValue))
-                    traceId = Encoding.UTF8.GetString((byte[])headers["TraceId"]);
-                switch (messageType)
+            }
+            catch (Exception ex)
+            {
+                try
                 {
-                    case Consts.UserMessage:
-                    case Consts.RpcMessage:
-                        {
-                            //赋值TraceId，用于日志跟踪                        
+                    this.logger.LogTagError("RabbitConsumer", ex, $"消息协议无效：{this.QueueName}");
+                    // 无效协议不立即循环重投；配置 DLX 后进入死信队列。
+                    await this.SafeNack(rabbitChannel, deliveryTag, false);
+                }
+                finally { await this.ExitAsync(); }
+                return;
+            }
+            if (this.isMailbox)
+            {
+                try { await this.mailbox.EnqueueAsync(routingKey, ExecuteDeliveryAsync); }
+                catch
+                {
+                    try { await this.SafeNack(rabbitChannel, deliveryTag); }
+                    finally { await this.ExitAsync(); }
+                    throw;
+                }
+            }
+            else await ExecuteDeliveryAsync();
+
+            async Task ExecuteDeliveryAsync()
+            {
+                try
+                {
+                    var iLoop = 0;
+                    Exception exception = null;
+                    bool isSuccess = true;
+
+                    //内部消息，交给消息总分发处处理
+                    string result = null;
+                    var createdAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+                    switch (messageType)
+                    {
+                        case Consts.UserMessage:
+                        case Consts.RpcMessage:
+                            //赋值TraceId，用于日志跟踪
                             if (!string.IsNullOrEmpty(traceId))
                                 scopeObj = this.logger.BeginScope(new LogEntity { TraceId = traceId });
 
@@ -258,7 +348,7 @@ class RabbitConsumer
                             {
                                 try
                                 {
-                                    var typedConsumerHandler = this.exchangeHandlers[ea.Exchange];
+                                    var typedConsumerHandler = this.exchangeHandlers[exchange];
                                     result = await typedConsumerHandler.Invoke(jsonBody);
                                     isSuccess = true;
                                     break;
@@ -284,8 +374,8 @@ class RabbitConsumer
                                     {
                                         LogId = logId,
                                         TraceId = traceId,
-                                        Exchange = ea.Exchange,
-                                        RoutingKey = ea.RoutingKey,
+                                        Exchange = exchange,
+                                        RoutingKey = routingKey,
                                         Queue = this.QueueName,
                                         Body = jsonBody,
                                         IsSuccess = isSuccess,
@@ -307,7 +397,7 @@ class RabbitConsumer
                                     ApiType = (int)ApiType.LocalInvoke,
                                     TraceId = traceId,
                                     Tag = "RabbitConsumer",
-                                    Body = $"consumed {resultBody}, queue: {this.QueueName}, exchange: {ea.Exchange}, routingKey: {ea.RoutingKey}",
+                                    Body = $"consumed {resultBody}, queue: {this.QueueName}, exchange: {exchange}, routingKey: {routingKey}",
                                     LogLevel = (int)(isSuccess ? LogLevel.Information : LogLevel.Error),
                                     Exception = exception,
                                     Request = jsonBody,
@@ -319,7 +409,7 @@ class RabbitConsumer
                             if (messageType == Consts.RpcMessage)
                             {
                                 //Console.WriteLine($"RpcMessage, Publish Response, MessageId: {message.MessageId}, ReplyTo:{replyToQueue}, DateTime: {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss}");
-                                var replyToQueue = ea.BasicProperties.ReplyTo;
+                                var replyToQueue = replyTo;
                                 var rpcMessageType = isSuccess ? Consts.RpcResponse : Consts.RpcFailure;
                                 await this.parent.ProcessMessage(new Message
                                 {
@@ -327,7 +417,7 @@ class RabbitConsumer
                                     Type = rpcMessageType,
                                     Exchange = Consts.RpcExchange,
                                     RoutingKey = replyToQueue,
-                                    ReplyTo = ea.BasicProperties.ReplyTo,
+                                    ReplyTo = replyTo,
                                     Body = result,
                                     TraceId = traceId,
                                     Waiter = new(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -336,31 +426,32 @@ class RabbitConsumer
                             //RPC消息直接跳过，因为异常已经返回到前端了
                             if (!isSuccess && messageType == Consts.UserMessage)
                                 throw exception;
-                        }
-                        break;
+                            break;
+                    }
+
+                    await this.AckAsync(rabbitChannel, deliveryTag);
                 }
-                await this.channel.BasicAckAsync(ea.DeliveryTag, false);
-            }
-            catch (Exception ex)
-            {
-                var messageJson = new Message
+                catch (Exception ex)
                 {
-                    MessageId = ea.BasicProperties.MessageId,
-                    Type = ea.BasicProperties.Type,
-                    TraceId = traceId,
-                    Exchange = ea.Exchange,
-                    RoutingKey = ea.RoutingKey,
-                    ReplyTo = ea.BasicProperties.ReplyTo,
-                    Body = jsonBody
-                }.ToJson();
-                this.logger.LogTagError("RabbitConsumer", ex, $"BindUserMessageHandler，处理用户消息异常, ConsumerId: {this.ConsumerId}, Message: {messageJson}");
-                Console.WriteLine($"处理用户消息异常, Message: {messageJson}, Exception: {ex}");
-                await this.SafeNack(this.channel, ea.DeliveryTag);
-            }
-            finally
-            {
-                scopeObj?.Dispose();
-                await this.ExitAsync();
+                    var messageJson = new Message
+                    {
+                        MessageId = messageId,
+                        Type = messageType,
+                        TraceId = traceId,
+                        Exchange = exchange,
+                        RoutingKey = routingKey,
+                        ReplyTo = replyTo,
+                        Body = jsonBody
+                    }.ToJson();
+                    this.logger.LogTagError("RabbitConsumer", ex, $"BindUserMessageHandler，处理用户消息异常, ConsumerId: {this.ConsumerId}, Message: {messageJson}");
+                    Console.WriteLine($"处理用户消息异常, Message: {messageJson}, Exception: {ex}");
+                    await this.SafeNack(rabbitChannel, deliveryTag);
+                }
+                finally
+                {
+                    try { scopeObj?.Dispose(); }
+                    finally { await this.ExitAsync(); }
+                }
             }
         };
         this.consumerTag = await this.channel.BasicConsumeAsync(this.QueueName, false, this.consumer);
@@ -526,36 +617,28 @@ class RabbitConsumer
         }
         return consumerHandler;
     }
-    private async Task<bool> TryEnterAsync()
+    private Task<bool> TryEnterAsync()
     {
-        await this.lifecycleLocker.WaitAsync();
-        try
+        lock (this.stateSyncRoot)
         {
-            if (Volatile.Read(ref this.state) != 1)
-                return false;
+            if (this.state != 1)
+                return Task.FromResult(false);
+
             Interlocked.Increment(ref this.workers);
-            return true;
-        }
-        finally
-        {
-            this.lifecycleLocker.Release();
+            return Task.FromResult(true);
         }
     }
-    private async Task ExitAsync()
+    private Task ExitAsync()
     {
-        await this.lifecycleLocker.WaitAsync();
-        try
+        lock (this.stateSyncRoot)
         {
             var remainingWorkers = Interlocked.Decrement(ref this.workers);
-            if (remainingWorkers > 0) return;
+            if (remainingWorkers > 0) return Task.CompletedTask;
             if (remainingWorkers < 0)
                 throw new InvalidOperationException($"RabbitConsumer workers小于0，QueueName: {this.QueueName}, ConsumerId: {this.ConsumerId}");
-            if (Volatile.Read(ref this.state) is 0 or 2)
+            if (this.state is 0 or 2)
                 this.workersWaiter?.TrySetResult(true);
-        }
-        finally
-        {
-            this.lifecycleLocker.Release();
+            return Task.CompletedTask;
         }
     }
 }
