@@ -283,7 +283,6 @@ class RabbitConsumer
                 await this.SafeNack(rabbitChannel, deliveryTag);
                 return;
             }
-            IDisposable scopeObj = null;
             string traceId = null;
             string routingKey = null;
             string jsonBody = null;
@@ -314,7 +313,7 @@ class RabbitConsumer
             }
             if (this.isMailbox)
             {
-                try { await this.mailbox.EnqueueAsync(routingKey, ExecuteDeliveryAsync); }
+                try { await this.mailbox.EnqueueAsync(routingKey, ExecuteAsync); }
                 catch
                 {
                     try { await this.SafeNack(rabbitChannel, deliveryTag); }
@@ -322,10 +321,12 @@ class RabbitConsumer
                     throw;
                 }
             }
-            else await ExecuteDeliveryAsync();
+            else await ExecuteAsync();
 
-            async Task ExecuteDeliveryAsync()
+            //方法内引用的变量自动封装闭包，不会多消息共享，避免多线程并发问题
+            async Task ExecuteAsync()
             {
+                IDisposable scopeObj = null;
                 try
                 {
                     var iLoop = 0;
@@ -335,7 +336,6 @@ class RabbitConsumer
                     //内部消息，交给消息总分发处处理
                     string result = null;
                     var createdAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-
                     switch (messageType)
                     {
                         case Consts.UserMessage:
@@ -428,7 +428,6 @@ class RabbitConsumer
                                 throw exception;
                             break;
                     }
-
                     await this.AckAsync(rabbitChannel, deliveryTag);
                 }
                 catch (Exception ex)
